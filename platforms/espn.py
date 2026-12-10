@@ -17,6 +17,7 @@ HISTORY_API = "https://fantasy.espn.com/apis/v3/games/ffl/leagueHistory/{league_
 
 VIEWS = ["mTeam", "mMatchupScore", "mSettings", "mRoster"]
 BOXSCORE_VIEWS = ["mBoxscore", "mMatchupScore", "mTeam"]
+ROSTER_VIEWS = ["mRoster", "mTeam"]
 
 # ESPN lineup slot IDs that mean "did not count toward the team's score" this week.
 BENCH_SLOT_IDS = {20, 21}  # 20 = BE (bench), 21 = IR
@@ -50,6 +51,15 @@ PLATFORM = "espn"
 # comment in pull_season -- so this is a ceiling, not a promise every week
 # up to it will actually have usable data.
 MAX_PROJECTED_WEEK = 16
+
+# Last week of the longest Grand Prix (4 cups x 4 weeks). Weeks 15-16 are
+# fantasy playoff weeks, but every team still races in the cup -- so for
+# any week up to this one, a team with no matchup on ESPN's schedule
+# (eliminated, or a playoff round not scheduled yet) still gets its
+# actual/projected starter points pulled from the full league roster (see
+# fill_missing_teams). Beyond it (e.g. a week-17 championship) nothing
+# changes: only teams with real matchups are pulled.
+GRAND_PRIX_LAST_WEEK = 16
 
 
 def fetch_league_json(league_id, year, espn_s2="", swid=""):
@@ -87,10 +97,11 @@ def fetch_league_json(league_id, year, espn_s2="", swid=""):
     )
 
 
-def fetch_week_boxscore(league_id, year, week, espn_s2="", swid=""):
+def fetch_week_boxscore(league_id, year, week, espn_s2="", swid="", views=None):
     """Fetch the roster/boxscore snapshot for a single scoring period (week).
     ESPN only returns individual-player detail for the specific week you ask
-    for, so this has to be called once per played week."""
+    for, so this has to be called once per played week. `views` overrides
+    the default boxscore views (see fetch_week_rosters)."""
     cookies = {}
     if espn_s2:
         cookies["espn_s2"] = espn_s2
@@ -99,13 +110,13 @@ def fetch_week_boxscore(league_id, year, week, espn_s2="", swid=""):
     headers = {"User-Agent": "Mozilla/5.0"}
 
     url = CURRENT_API.format(year=year, league_id=league_id)
-    params = {"view": BOXSCORE_VIEWS, "scoringPeriodId": week}
+    params = {"view": views or BOXSCORE_VIEWS, "scoringPeriodId": week}
     resp = requests.get(url, params=params, cookies=cookies, headers=headers, timeout=30)
 
     if resp.status_code != 200:
         # Fallback for older seasons served off the leagueHistory endpoint.
         url = HISTORY_API.format(league_id=league_id)
-        params = {"seasonId": year, "view": BOXSCORE_VIEWS, "scoringPeriodId": week}
+        params = {"seasonId": year, "view": views or BOXSCORE_VIEWS, "scoringPeriodId": week}
         resp = requests.get(url, params=params, cookies=cookies, headers=headers, timeout=30)
         if resp.status_code != 200:
             raise RuntimeError(f"Boxscore request failed for {year} week {week} (status {resp.status_code}).")
@@ -113,6 +124,17 @@ def fetch_week_boxscore(league_id, year, week, espn_s2="", swid=""):
         return data[0] if isinstance(data, list) else data
 
     return resp.json()
+
+
+def fetch_week_rosters(league_id, year, week, espn_s2="", swid=""):
+    """Every team's roster (with lineup slots and per-player stats) for one
+    scoring period, via the league endpoint's mRoster view -- unlike the
+    boxscore, which only includes teams that have a matchup on the
+    schedule that week. Needed for the Grand Prix's playoff weeks (see
+    GRAND_PRIX_LAST_WEEK): a team knocked out of the fantasy playoffs, or a
+    week whose playoff matchups ESPN hasn't put on the schedule yet, still
+    has a lineup and still races in the cup."""
+    return fetch_week_boxscore(league_id, year, week, espn_s2, swid, views=ROSTER_VIEWS)
 
 
 def _player_week_points(player, week, stat_source_id=0):
@@ -193,6 +215,18 @@ def _week_has_started(week_raw, week):
     return False
 
 
+def _roster_week_started(roster_raw, week):
+    """Same test as _week_has_started, but over the full league roster
+    (fetch_week_rosters) instead of the boxscore's scheduled matchups."""
+    for t in roster_raw.get("teams", []):
+        for entry in (t.get("roster") or {}).get("entries", []):
+            player = entry.get("playerPoolEntry", {}).get("player", {})
+            for stat in player.get("stats", []):
+                if stat.get("scoringPeriodId") == week and stat.get("statSourceId") == 0:
+                    return True
+    return False
+
+
 def extract_player_rows(week_raw, year, week, team_manager, team_name, stat_source_id=0, points_fn=None):
     """Parse a single week's boxscore payload into one row per starting-lineup
     player (bench/IR excluded). `stat_source_id` selects actual (0, default)
@@ -212,39 +246,108 @@ def extract_player_rows(week_raw, year, week, team_manager, team_name, stat_sour
                 continue
             team_id = team_data.get("teamId")
             roster = team_data.get("rosterForCurrentScoringPeriod") or {}
-            for entry in roster.get("entries", []):
-                slot_id = entry.get("lineupSlotId")
-                if slot_id in BENCH_SLOT_IDS:
-                    continue  # not part of the starting lineup this week
-
-                player = entry.get("playerPoolEntry", {}).get("player", {})
-                if points_fn is not None:
-                    points = points_fn(player, week)
-                else:
-                    points = _player_week_points(player, week, stat_source_id)
-                if points is None and stat_source_id == 0 and points_fn is None:
-                    # Fallback only applies to a plain actual (not
-                    # projected, not blended) read -- appliedStatTotal
-                    # reflects whatever ESPN currently treats as "the"
-                    # total for this roster entry, which is only a safe
-                    # stand-in for the real statSourceId=0 lookup above,
-                    # not necessarily a specific projection.
-                    points = entry.get("playerPoolEntry", {}).get("appliedStatTotal")
-
-                rows.append(
-                    {
-                        "season": year,
-                        "week": week,
-                        "manager": team_manager.get(team_id, "Unknown"),
-                        "team": team_name.get(team_id),
-                        "player": player.get("fullName", "Unknown"),
-                        "position": PRO_POSITION_MAP.get(player.get("defaultPositionId"), "UNK"),
-                        "points": round(points, 2) if points is not None else None,
-                        "platform_team_id": team_id,
-                        "platform_player_id": player.get("id") or entry.get("playerId"),
-                    }
-                )
+            rows.extend(
+                _starter_rows(roster.get("entries", []), team_id, year, week, team_manager, team_name, stat_source_id, points_fn)
+            )
     return rows
+
+
+def _starter_rows(entries, team_id, year, week, team_manager, team_name, stat_source_id=0, points_fn=None):
+    """One row per starting-lineup entry (bench/IR skipped) -- shared by the
+    boxscore parser above and the all-teams roster parser below."""
+    rows = []
+    for entry in entries:
+        slot_id = entry.get("lineupSlotId")
+        if slot_id in BENCH_SLOT_IDS:
+            continue  # not part of the starting lineup this week
+
+        player = entry.get("playerPoolEntry", {}).get("player", {})
+        if points_fn is not None:
+            points = points_fn(player, week)
+        else:
+            points = _player_week_points(player, week, stat_source_id)
+        if points is None and stat_source_id == 0 and points_fn is None:
+            # Fallback only applies to a plain actual (not
+            # projected, not blended) read -- appliedStatTotal
+            # reflects whatever ESPN currently treats as "the"
+            # total for this roster entry, which is only a safe
+            # stand-in for the real statSourceId=0 lookup above,
+            # not necessarily a specific projection.
+            points = entry.get("playerPoolEntry", {}).get("appliedStatTotal")
+
+        rows.append(
+            {
+                "season": year,
+                "week": week,
+                "manager": team_manager.get(team_id, "Unknown"),
+                "team": team_name.get(team_id),
+                "player": player.get("fullName", "Unknown"),
+                "position": PRO_POSITION_MAP.get(player.get("defaultPositionId"), "UNK"),
+                "points": round(points, 2) if points is not None else None,
+                "platform_team_id": team_id,
+                "platform_player_id": player.get("id") or entry.get("playerId"),
+            }
+        )
+    return rows
+
+
+def fill_missing_teams(rows, league_id, year, week, team_manager, team_name, espn_s2="", swid="",
+                       stat_source_id=0, points_fn=None):
+    """Grand Prix weeks only (week <= GRAND_PRIX_LAST_WEEK): add starter rows
+    for every team that has no rows yet for this week -- i.e. no matchup on
+    ESPN's schedule (eliminated from the fantasy playoffs with no
+    consolation game, or a playoff week whose bracket ESPN hasn't
+    scheduled yet) -- read from that week's full league roster instead of
+    the boxscore. Points are player points only, like every other row.
+    Returns (rows_with_fill, filled_team_ids). Best effort: a failed roster
+    fetch just leaves those teams out, same as before this existed."""
+    if week > GRAND_PRIX_LAST_WEEK:
+        return rows, []
+    covered = {r["platform_team_id"] for r in rows}
+    missing = [tid for tid in team_name if tid not in covered]
+    if not missing:
+        return rows, []
+    try:
+        roster_raw = fetch_week_rosters(league_id, year, week, espn_s2, swid)
+    except Exception as exc:  # noqa: BLE001 -- best effort, see docstring
+        print(f"    Could not pull week {week} rosters for teams without a matchup: {exc}", file=sys.stderr)
+        return rows, []
+    extra = []
+    for t in roster_raw.get("teams", []):
+        tid = t.get("id")
+        if tid not in missing:
+            continue
+        extra.extend(
+            _starter_rows((t.get("roster") or {}).get("entries", []), tid, year, week,
+                          team_manager, team_name, stat_source_id, points_fn)
+        )
+    return rows + extra, sorted({r["platform_team_id"] for r in extra})
+
+
+def _solo_records(week, team_ids, points_by_team):
+    """Matchup-shaped rows for teams racing without a scheduled opponent
+    this week (see fill_missing_teams) -- recorded as a bye so the
+    Grand Prix counts their score and Double Dash has them race alone."""
+    return [
+        {
+            "week": week,
+            "matchup_id": None,
+            "home_platform_team_id": tid,
+            "away_platform_team_id": None,
+            "home_points": points_by_team.get(tid, 0.0),
+            "away_points": None,
+            "is_bye": True,
+        }
+        for tid in team_ids
+    ]
+
+
+def _points_by_team(rows):
+    totals = {}
+    for row in rows:
+        tid = row["platform_team_id"]
+        totals[tid] = round(totals.get(tid, 0.0) + (row["points"] or 0.0), 2)
+    return totals
 
 
 def build_manager_map(raw):
@@ -325,10 +428,20 @@ def build_matchup_records(raw, year, team_manager):
     """
     matchup_records = []
     weeks = set()
+    # A week is undecided only while one of its REAL (two-team) matchups is
+    # -- ESPN leaves a playoff bye entry (e.g. the top seeds' week-15 byes)
+    # at winner "UNDECIDED" forever, which used to pin live_week to that
+    # week for the rest of the season (and permanently for past seasons).
     undecided_weeks = set()
+    decided_real_weeks = set()
     for m in raw.get("schedule", []):
+        if (m.get("away") or {}).get("teamId") is None:
+            continue
         if m.get("winner") == "UNDECIDED":
             undecided_weeks.add(m.get("matchupPeriodId"))
+        else:
+            decided_real_weeks.add(m.get("matchupPeriodId"))
+    last_decided_real_week = max(decided_real_weeks) if decided_real_weeks else 0
 
     live_week = min(undecided_weeks) if undecided_weeks else None
     live_pairings = []
@@ -337,8 +450,13 @@ def build_matchup_records(raw, year, team_manager):
     for m in raw.get("schedule", []):
         week = m.get("matchupPeriodId")
         winner = m.get("winner")
+        is_bye_entry = (m.get("away") or {}).get("teamId") is None
+        # A bye in an already-finished week counts as decided (see above).
+        bye_in_finished_week = (
+            is_bye_entry and week not in undecided_weeks and week is not None and week <= last_decided_real_week
+        )
 
-        if winner == "UNDECIDED":
+        if winner == "UNDECIDED" and not bye_in_finished_week:
             home = m.get("home") or {}
             away = m.get("away") or {}
             home_id = home.get("teamId")
@@ -386,7 +504,10 @@ def build_player_points_rows(league_id, year, weeks, team_manager, team_name, es
     rows = []
     for week in weeks:
         week_raw = fetch_week_boxscore(league_id, year, week, espn_s2, swid)
-        rows.extend(extract_player_rows(week_raw, year, week, team_manager, team_name))
+        week_rows = extract_player_rows(week_raw, year, week, team_manager, team_name)
+        # Playoff weeks inside the Grand Prix: teams with no matchup still race.
+        week_rows, _ = fill_missing_teams(week_rows, league_id, year, week, team_manager, team_name, espn_s2, swid)
+        rows.extend(week_rows)
     rows.sort(key=lambda r: (r["week"], r["manager"], r["position"], r["player"]))
     return rows
 
@@ -452,10 +573,29 @@ def pull_season(conn, league_config, year, external_season_id):
     live_player_rows = []
     live_week_raw = None
     live_week_started = False
-    if live_week is not None and live_pairings:
+
+    # Grand Prix playoff weeks can be in progress with NOTHING on ESPN's
+    # schedule for them yet (no undecided matchup -> no live_week above).
+    # If the week right after the last decided one is a Grand Prix week and
+    # real games in it have kicked off (per the full league roster), treat
+    # it as the live week anyway -- every team racing solo.
+    final_period = (raw.get("status") or {}).get("finalScoringPeriod") or MAX_PROJECTED_WEEK
+    unscheduled_week_started = False
+    if live_week is None:
+        candidate = max(played_weeks, default=0) + 1
+        if candidate <= min(GRAND_PRIX_LAST_WEEK, final_period):
+            try:
+                roster_raw = fetch_week_rosters(external_season_id, year, candidate, espn_s2, swid)
+                if _roster_week_started(roster_raw, candidate):
+                    live_week = candidate
+                    unscheduled_week_started = True
+            except Exception as exc:  # noqa: BLE001 -- best effort, same as the live block below
+                print(f"    Could not check week {candidate} rosters: {exc}", file=sys.stderr)
+
+    if live_week is not None:
         try:
             live_week_raw = fetch_week_boxscore(external_season_id, year, live_week, espn_s2, swid)
-            live_week_started = _week_has_started(live_week_raw, live_week)
+            live_week_started = unscheduled_week_started or _week_has_started(live_week_raw, live_week)
         except Exception as exc:  # noqa: BLE001 -- see comment above
             print(f"    Could not pull live week {live_week} boxscore: {exc}", file=sys.stderr)
             live_week_raw = None
@@ -463,12 +603,11 @@ def pull_season(conn, league_config, year, external_season_id):
         if live_week_raw is not None and live_week_started:
             try:
                 live_player_rows = extract_player_rows(live_week_raw, year, live_week, team_manager, team_name)
-                live_points_by_team = {}
-                for row in live_player_rows:
-                    tid = row["platform_team_id"]
-                    live_points_by_team[tid] = round(
-                        live_points_by_team.get(tid, 0.0) + (row["points"] or 0.0), 2
-                    )
+                live_player_rows, live_solo_teams = fill_missing_teams(
+                    live_player_rows, external_season_id, year, live_week, team_manager, team_name, espn_s2, swid
+                )
+                live_points_by_team = _points_by_team(live_player_rows)
+                live_matchup_records.extend(_solo_records(live_week, live_solo_teams, live_points_by_team))
 
                 for pairing in live_pairings:
                     home_id = pairing["home_platform_team_id"]
@@ -512,18 +651,18 @@ def pull_season(conn, league_config, year, external_season_id):
     # Finish doesn't have a live-week number yet, not that the whole pull
     # should fail.
     projected_matchup_records = []
-    if live_week is not None and live_pairings and live_week_raw is not None:
+    if live_week is not None and live_week_raw is not None:
         try:
             blended_rows = extract_player_rows(
                 live_week_raw, year, live_week, team_manager, team_name,
                 points_fn=_blended_player_week_points,
             )
-            blended_points_by_team = {}
-            for row in blended_rows:
-                tid = row["platform_team_id"]
-                blended_points_by_team[tid] = round(
-                    blended_points_by_team.get(tid, 0.0) + (row["points"] or 0.0), 2
-                )
+            blended_rows, blended_solo_teams = fill_missing_teams(
+                blended_rows, external_season_id, year, live_week, team_manager, team_name, espn_s2, swid,
+                points_fn=_blended_player_week_points,
+            )
+            blended_points_by_team = _points_by_team(blended_rows)
+            projected_matchup_records.extend(_solo_records(live_week, blended_solo_teams, blended_points_by_team))
 
             for pairing in live_pairings:
                 home_id = pairing["home_platform_team_id"]
@@ -551,6 +690,16 @@ def pull_season(conn, league_config, year, external_season_id):
     # live-week block above. Wrapped in its own try/except for the same
     # reason as the live block: a hiccup here is a nice-to-have miss, not
     # worth failing the pull over.
+    # Every remaining week through the end of the Grand Prix gets a
+    # projection, even one with nothing on ESPN's schedule yet (playoff
+    # rounds are only scheduled once the previous round is set) -- those
+    # weeks are read from the full league roster instead (see
+    # fill_missing_teams), every team racing solo.
+    last_projected_week = min(MAX_PROJECTED_WEEK, GRAND_PRIX_LAST_WEEK, final_period)
+    first_future_week = (live_week if live_week is not None else max(played_weeks, default=0)) + 1
+    for wk in range(first_future_week, last_projected_week + 1):
+        future_pairings_by_week.setdefault(wk, [])
+
     if future_pairings_by_week:
         # Accumulated separately from projected_matchup_records and only
         # merged in on success -- an error partway through this loop should
@@ -560,9 +709,15 @@ def pull_season(conn, league_config, year, external_season_id):
         future_records = []
         try:
             for week in sorted(future_pairings_by_week):
-                week_raw = fetch_week_boxscore(external_season_id, year, week, espn_s2, swid)
-                week_player_rows = extract_player_rows(
-                    week_raw, year, week, team_manager, team_name, stat_source_id=1
+                week_player_rows = []
+                if future_pairings_by_week[week]:
+                    week_raw = fetch_week_boxscore(external_season_id, year, week, espn_s2, swid)
+                    week_player_rows = extract_player_rows(
+                        week_raw, year, week, team_manager, team_name, stat_source_id=1
+                    )
+                week_player_rows, solo_teams = fill_missing_teams(
+                    week_player_rows, external_season_id, year, week, team_manager, team_name, espn_s2, swid,
+                    stat_source_id=1,
                 )
                 # ESPN only populates real projections once a week gets
                 # close -- a week far enough out comes back with every
@@ -574,10 +729,8 @@ def pull_season(conn, league_config, year, external_season_id):
                 if not any(row["points"] is not None for row in week_player_rows):
                     continue
 
-                points_by_team = {}
-                for row in week_player_rows:
-                    tid = row["platform_team_id"]
-                    points_by_team[tid] = round(points_by_team.get(tid, 0.0) + (row["points"] or 0.0), 2)
+                points_by_team = _points_by_team(week_player_rows)
+                future_records.extend(_solo_records(week, solo_teams, points_by_team))
 
                 for pairing in future_pairings_by_week[week]:
                     home_id = pairing["home_platform_team_id"]

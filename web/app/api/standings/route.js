@@ -45,13 +45,15 @@ export async function GET(request) {
   // slider currently covers (see computeStandings in standings/page.js).
   const weeklyRecords = await query(
     `WITH sides AS (
-       SELECT season, week, home_team_id AS team_id, home_points AS points_for, away_points AS points_against,
+       SELECT season, week, home_team_id AS team_id, away_team_id AS opp_team_id,
+              home_points AS points_for, away_points AS points_against,
               CASE WHEN winner = 'HOME' THEN 1 ELSE 0 END AS win,
               CASE WHEN winner = 'AWAY' THEN 1 ELSE 0 END AS loss,
               CASE WHEN winner = 'TIE' THEN 1 ELSE 0 END AS tie
        FROM matchups WHERE is_bye = 0
        UNION ALL
-       SELECT season, week, away_team_id AS team_id, away_points AS points_for, home_points AS points_against,
+       SELECT season, week, away_team_id AS team_id, home_team_id AS opp_team_id,
+              away_points AS points_for, home_points AS points_against,
               CASE WHEN winner = 'AWAY' THEN 1 ELSE 0 END AS win,
               CASE WHEN winner = 'HOME' THEN 1 ELSE 0 END AS loss,
               CASE WHEN winner = 'TIE' THEN 1 ELSE 0 END AS tie
@@ -60,13 +62,18 @@ export async function GET(request) {
      SELECT s.week,
             t.team_name AS team,
             m.manager_name AS manager,
-            s.points_for,
-            s.points_against,
+            -- Player points only: drops the +1 playoff "home field
+            -- advantage" ESPN adds to its team totals (see
+            -- api/matchups/route.js); ESPN's total is only a fallback.
+            COALESCE(wf.points, s.points_for) AS points_for,
+            COALESCE(wa.points, s.points_against) AS points_against,
             s.win,
             s.loss,
             s.tie
      FROM sides s
      JOIN teams t ON t.team_id = s.team_id
+     LEFT JOIN weekly_manager_points wf ON wf.team_id = s.team_id AND wf.week = s.week AND wf.season = s.season
+     LEFT JOIN weekly_manager_points wa ON wa.team_id = s.opp_team_id AND wa.week = s.week AND wa.season = s.season
      JOIN managers m ON m.manager_id = t.manager_id
      WHERE s.season = ? AND t.league_id = (SELECT league_id FROM leagues WHERE slug = ?)
      ORDER BY s.week, team`,
